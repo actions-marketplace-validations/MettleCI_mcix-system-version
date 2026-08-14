@@ -30,7 +30,7 @@ set -euo pipefail
 # -----
 export MCIX_CMD_NAME="mcix system version"
 export MCIX_BIN_DIR="/usr/share/mcix/bin"
-export MCIX_LOG_DIR="/usr/share/mcix"
+export MCIX_LOG_DIR="/usr/share/mcix/logs"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$MCIX_BIN_DIR"
 
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT must be set}"
@@ -63,14 +63,14 @@ EOF
     echo '<details>'
     echo '<summary>Image compliance information</summary>'
     echo # A blank line after the <summary> tag is required by GitHub to format the content correctly
-    echo "${MCIX_COMPLIANCE_DIR}/scan-metadata.txt"
+    echo "Available in \`${MCIX_COMPLIANCE_DIR}/scan-metadata.txt\`"
     echo '```'
     cat "${MCIX_COMPLIANCE_DIR}/scan-metadata.txt"
     echo '```'
-    echo '</details>'
     echo
     echo 'You can inspect the image OCI and other compliance labels with:'
     echo "\`docker inspect <image-ref>:<version-tag> --format '{{ json .Config.Labels }}'\`"
+    echo '</details>'
     
     # Display the environment variables provided by GitHub to the execution environment. (collapsed by default)
     echo '<details>'
@@ -80,7 +80,24 @@ EOF
     env | sort
     echo '```'
     echo '</details>'
+  } >>"$GITHUB_STEP_SUMMARY"
 
+  # Surface "logged error ID" failures (if detected)
+  if [ -n "${MCIX_LOGGED_ERROR_ID:-}" ] && [ -w "$GITHUB_STEP_SUMMARY" ]; then
+    {
+      echo "**❌ Error:** There was an error logged while running the command."
+      if [ -n "${MCIX_LOGGED_ERROR_ID:-}" ]; then
+        # Capture the log entry and include it in the summary for visibility. 
+        grep "(ID ${MCIX_LOGGED_ERROR_ID}" ${MCIX_LOG_DIR}/*.log | sed -n 's/.*(ID [^)]*): //p' \
+          || echo "(Failed to extract log details for ID ${MCIX_LOGGED_ERROR_ID})"
+      fi
+    } >>"$GITHUB_STEP_SUMMARY"
+    # Set a workflow error annotation for visibility. This will show up in the 'Annotations' tab 
+    # but it won't fail the action on its own (since some errors are "log and continue".)
+    gh_error "MCIX System Version" "There was an error logged during the execution of 'mcix system version'"
+  fi
+
+  {
     # Display a tabulated form of the plugins reported by mcix system version output (collapsed by default)
     echo '<details>'
     echo '<summary>MCIX plugins loaded</summary>'
@@ -121,8 +138,37 @@ EOF
       }
     '  "$tmp_out"
     echo '</details>'
-
   } >>"$GITHUB_STEP_SUMMARY"
+
+  if [ -f "$MCIX_LOG_DIR/cli.$(date +%F).log" ]; then
+    {
+      # Display the contents of the mcix command's log file. (collapsed by default)
+      echo '<details>'
+      echo "<summary>${MCIX_CMD_NAME} log - ${MCIX_LOG_DIR}/cli.$(date +%F).log</summary>"
+      echo # A blank line after the <summary> tag is required by GitHub to format the content correctly
+      echo '```'
+      cat "${MCIX_LOG_DIR}/cli.$(date +%F).log"
+      echo '```'
+      echo '</details>'
+    } >>"$GITHUB_STEP_SUMMARY"
+  else
+      gh_warn "Log file for '${MCIX_CMD_NAME}' not found" "Continuing without failing the action."
+  fi
+
+  for file in $MCIX_LOG_DIR/exception.*.log; do
+    if [ -f "$file" ]; then
+      {
+        # Display the contents of the mcix command's log file. (collapsed by default)
+        echo '<details>'
+        echo "<summary>Exception Log - $file</summary>"
+        echo # A blank line after the <summary> tag is required by GitHub to format the content correctly
+        echo '```'
+        cat $file
+        echo '```'
+        echo '</details>'
+      } >>"$GITHUB_STEP_SUMMARY"
+    fi
+  done 2>/dev/null
 }
 
 # ---------
@@ -147,6 +193,16 @@ trap 'write_return_code_and_summary; cleanup' EXIT
 # There are GOOD REASONS we don't use MCIX_CMD_NAME here, but the necessary lesson
 # in shell variable expansion is too long to go into here.  Just trust me - JMcK.
 set -- mcix system version
+
+# Append any additional arguments
+ADDITIONAL_ARGS="${PARAM_ADDITIONAL_ARGS:-}"
+if [ -n "$ADDITIONAL_ARGS" ]; then
+  readarray -t args < <(printf "%s" "$ADDITIONAL_ARGS" | xargs -n 1)
+
+  for arg in "${args[@]}"; do
+    set -- "$@" $arg
+  done
+fi
 
 # Prepare a file to capture output so we can detect "It has been logged (ID ...)" failures.
 tmp_out="$(mktemp)"
